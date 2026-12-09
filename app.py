@@ -1,33 +1,52 @@
+"""SourceInsight v2 — Lightweight Cloud-Ready Hybrid RAG Codebase Q&A Workspace."""
+
+from __future__ import annotations
+
+import html
 import os
-import re
-import tempfile
-import subprocess
-import shutil
 import time
+
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv
 
-# LangChain components
-from langchain_core.documents import Document as LCDocument
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
-from langchain_community.vectorstores import FAISS
+from src.config import DEFAULT_CONFIG, is_cloud_mode, load_provider_keys
+from src.ingestion import (
+    IndexedFile,
+    clone_and_scan_github,
+    compute_repo_fingerprint,
+    scan_directory,
+    scan_zip_bytes,
+)
+from src.llm import (
+    CitationRef,
+    ResponseCache,
+    build_provider_cascade,
+    build_qa_prompt,
+    contextualize_query,
+    extract_validated_citations,
+    generate_readme_section,
+    stream_cascade_answer,
+)
+from src.retrieval import (
+    IndexBuildReport,
+    build_hybrid_index,
+    clear_all_caches,
+    is_local_dense_available,
+)
 
-# Load environment variables
 load_dotenv()
 
-# Page Configuration
 st.set_page_config(
     page_title="SourceInsight - Codebase Q&A Workspace",
     page_icon="🧩",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-# Custom GitHub Light Visual Styling Injector
-st.markdown("""
+st.markdown(
+    """
 <style>
-    /* Custom background color variables mapping */
     :root {
         --bg-primary: #ffffff;
         --bg-secondary: #f6f8fa;
@@ -39,19 +58,16 @@ st.markdown("""
         --text-dim: #8c959f;
         --border-color: #d0d7de;
     }
-    
-    /* Styled widgets */
+
     .stApp {
         background-color: var(--bg-primary) !important;
         color: var(--text-main) !important;
     }
-    
-    /* Enforce dark text for markdown blocks to prevent theme clash text disappearances */
+
     .stApp [data-testid="stMarkdownContainer"] {
         color: var(--text-main) !important;
     }
-    
-    /* Custom status card */
+
     .status-card {
         padding: 10px 14px;
         border-radius: 6px;
@@ -77,28 +93,11 @@ st.markdown("""
         height: 8px;
         border-radius: 50%;
         display: inline-block;
+        flex-shrink: 0;
     }
     .dot-success { background-color: #1a7f37; }
     .dot-warning { background-color: #bf8700; }
-    
-    /* Micro-badges for references */
-    .ref-badge-btn {
-        background-color: var(--bg-secondary) !important;
-        border: 1px solid var(--border-color) !important;
-        color: var(--accent-cyan) !important;
-        padding: 4px 8px !important;
-        border-radius: 4px !important;
-        font-size: 0.75rem !important;
-        font-family: monospace !important;
-        margin-right: 6px !important;
-        margin-bottom: 6px !important;
-        display: inline-flex !important;
-        align-items: center !important;
-        cursor: pointer !important;
-    }
-    
-    
-    /* Style only secondary buttons in the sidebar (which are the file tree nodes) */
+
     div[data-testid="stSidebar"] .stButton > button[kind="secondary"] {
         background-color: transparent !important;
         border: none !important;
@@ -115,111 +114,49 @@ st.markdown("""
         background-color: var(--bg-secondary) !important;
         color: var(--accent-cyan) !important;
     }
-    
-    /* Code block customizations */
+
     pre code {
         font-family: 'Fira Code', monospace !important;
         font-size: 0.8rem !important;
     }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
-# --------------------------------------------------------------------------
-# IGNORE CONFIGURATIONS (Identical to Node.js backend)
-# --------------------------------------------------------------------------
-IGNORED_DIRS = {
-    '.git', 'node_modules', 'dist', 'build', '.next', '.nuxt', 'out', 'target',
-    'bin', 'obj', '.idea', '.vscode', '.gemini', 'venv', '.venv', 'env', 'temp_repos',
-    '__pycache__'
-}
 
-IGNORED_FILES = {
-    'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'Cargo.lock', 'poetry.lock',
-    '.DS_Store', 'thumbs.db', 'internship_report.docx'
-}
+def _init_session_state() -> None:
+    defaults = {
+        "indexed_files": [],
+        "hybrid_retriever": None,
+        "index_report": None,
+        "chat_history": [],
+        "stats": {"total_files": 0, "total_lines": 0, "total_bytes": 0},
+        "repo_name": "",
+        "repo_fingerprint": "",
+        "active_file": None,
+        "active_line_range": None,
+        "readme_draft": "",
+        "indexing_warning": None,
+        "commit_sha": "",
+        "response_cache": ResponseCache(max_entries=128),
+        "byok_gemini": "",
+        "byok_groq": "",
+        "byok_openrouter": "",
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 
-ALLOWED_EXTENSIONS = {
-    '.js', '.jsx', '.ts', '.tsx', '.py', '.java', '.cpp', '.c', '.h', '.hpp',
-    '.cs', '.go', '.html', '.css', '.json', '.md', '.txt', '.yml', '.yaml',
-    '.ini', '.conf', '.properties', '.sh', '.bat', '.ps1', '.rb', '.php',
-    '.sql', '.rs', '.kt', '.swift', '.gradle', '.xml', '.toml'
-}
 
-# --------------------------------------------------------------------------
-# SESSION STATE INITIALIZATION
-# --------------------------------------------------------------------------
-if 'indexed_files' not in st.session_state:
-    st.session_state.indexed_files = []  # List of dicts: {path, content, size, lines}
-if 'vector_store' not in st.session_state:
-    st.session_state.vector_store = None
-if 'tfidf_retriever' not in st.session_state:
-    st.session_state.tfidf_retriever = None
-if 'chat_history' not in st.session_state:
-    st.session_state.chat_history = []
-if 'stats' not in st.session_state:
-    st.session_state.stats = {'total_files': 0, 'total_lines': 0, 'total_bytes': 0}
-if 'repo_name' not in st.session_state:
-    st.session_state.repo_name = ""
-if 'active_file' not in st.session_state:
-    st.session_state.active_file = None
-if 'readme_draft' not in st.session_state:
-    st.session_state.readme_draft = ""
-if 'retriever_type' not in st.session_state:
-    st.session_state.retriever_type = "semantic"
-if 'indexing_warning' not in st.session_state:
-    st.session_state.indexing_warning = None
+_init_session_state()
 
-# --------------------------------------------------------------------------
-# HELPER BACKEND FUNCTIONS (Recursive Scan, Clone, Indexing)
-# --------------------------------------------------------------------------
-def scan_directory(dir_path):
-    files_list = []
-    base_dir = os.path.abspath(dir_path)
-    
-    for root, dirs, files in os.walk(base_dir):
-        # Prune ignored directories in-place
-        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]
-        
-        for file in files:
-            if file in IGNORED_FILES:
-                continue
-            ext = os.path.splitext(file)[1].lower()
-            lower_name = file.lower()
-            
-            is_allowed_name = lower_name in ['dockerfile', 'makefile', 'gemfile', 'rakefile', 'procfile']
-            if ext in ALLOWED_EXTENSIONS or is_allowed_name:
-                full_path = os.path.join(root, file)
-                rel_path = os.path.relpath(full_path, base_dir).replace('\\', '/')
-                
-                try:
-                    # Ignore files > 150KB to protect prompt tokens context limits
-                    file_size = os.path.getsize(full_path)
-                    if file_size > 150 * 1024:
-                        continue
-                        
-                    with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
-                        content = f.read()
-                        
-                    # Ignore binary files containing null bytes
-                    if '\u0000' in content:
-                        continue
-                        
-                    lines_count = len(content.splitlines())
-                    files_list.append({
-                        'path': rel_path,
-                        'content': content,
-                        'size': file_size,
-                        'lines': lines_count
-                    })
-                except Exception as e:
-                    print(f"Skipping {rel_path} due to error: {e}")
-                    
-    return files_list
 
-def build_tree_dict(paths_list):
-    tree = {"files": [], "dirs": {}}
-    for path in paths_list:
-        path_parts = path.split('/')
+@st.cache_data(show_spinner=False)
+def build_tree_dict(paths_tuple: tuple[str, ...]) -> dict:
+    tree: dict = {"files": [], "dirs": {}}
+    for path in paths_tuple:
+        path_parts = path.split("/")
         current_node = tree
         for part in path_parts[:-1]:
             if part not in current_node["dirs"]:
@@ -228,268 +165,355 @@ def build_tree_dict(paths_list):
         current_node["files"].append(path_parts[-1])
     return tree
 
-def render_tree(node, current_path=""):
+
+def render_tree(node: dict, current_path: str = "") -> None:
     for file in sorted(node["files"]):
-        rel_file_path = (os.path.join(current_path, file) if current_path else file).replace('\\', '/')
-        is_active = (st.session_state.active_file == rel_file_path)
+        rel_file_path = f"{current_path}/{file}" if current_path else file
+        is_active = st.session_state.active_file == rel_file_path
         label = f"👉 📄 {file}" if is_active else f"📄 {file}"
-        
-        # Secondary button representing a file
         if st.button(label, key=f"tree-file-{rel_file_path}", use_container_width=True):
             st.session_state.active_file = rel_file_path
+            st.session_state.active_line_range = None
             st.rerun()
-            
+
     for dir_name, sub_node in sorted(node["dirs"].items()):
-        rel_dir_path = (os.path.join(current_path, dir_name) if current_path else dir_name).replace('\\', '/')
-        
-        # Auto-expand subdirectory if it holds the active file
+        rel_dir_path = f"{current_path}/{dir_name}" if current_path else dir_name
         is_expanded = False
         if st.session_state.active_file:
-            is_expanded = st.session_state.active_file.startswith(rel_dir_path + "/") or st.session_state.active_file == rel_dir_path
-            
+            is_expanded = (
+                st.session_state.active_file.startswith(rel_dir_path + "/")
+                or st.session_state.active_file == rel_dir_path
+            )
         with st.expander(f"📁 {dir_name}", expanded=is_expanded):
             render_tree(sub_node, rel_dir_path)
 
-def clone_and_scan_github(github_url):
-    clean_url = github_url.strip().replace('.git', '')
-    url_parts = clean_url.split('/')
-    if len(url_parts) < 2:
-        raise ValueError("Invalid GitHub URL format.")
-    
-    owner, repo = url_parts[-2], url_parts[-1]
-    repo_name = f"{owner}/{repo}"
-    
-    # Create temp directory
-    temp_dir = tempfile.mkdtemp(prefix="repo_clone_")
-    
-    try:
-        # Clone using subprocess git command line call
-        print(f"Cloning {clean_url} into {temp_dir}...")
-        subprocess.run(["git", "clone", clean_url, temp_dir], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        files = scan_directory(temp_dir)
-        return files, repo_name
-    except Exception as e:
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        raise e
 
-def index_codebase(target_path, repo_type, api_key):
-    if not target_path:
-        st.error("Please enter a valid path or GitHub URL.")
+def render_highlighted_code_html(content: str, start_line: int, end_line: int) -> None:
+    """Render an HTML line-numbered code viewer that highlights and scrolls to [start_line, end_line]."""
+    lines = content.splitlines()
+    rows: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        is_hl = start_line <= idx <= end_line
+        row_cls = "line-row line-highlight" if is_hl else "line-row"
+        row_id = ' id="target-line"' if idx == start_line else ""
+        escaped = html.escape(line) or " "
+        rows.append(
+            f'<div class="{row_cls}"{row_id}>'
+            f'<span class="ln">{idx}</span>'
+            f'<span class="lc">{escaped}</span>'
+            f"</div>"
+        )
+
+    doc_html = f"""<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body {{
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #24292f;
+    font-family: 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }}
+  .code-wrap {{
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    overflow: auto;
+    height: 540px;
+    background: #ffffff;
+  }}
+  .line-row {{
+    display: flex;
+    padding: 0 10px 0 0;
+    white-space: pre;
+  }}
+  .line-highlight {{
+    background-color: #ddf4ff;
+    border-left: 3px solid #0969da;
+  }}
+  .ln {{
+    width: 48px;
+    min-width: 48px;
+    text-align: right;
+    padding-right: 12px;
+    color: #8c959f;
+    user-select: none;
+    border-right: 1px solid #eaeef2;
+    margin-right: 12px;
+  }}
+  .line-highlight .ln {{
+    color: #0969da;
+    font-weight: 600;
+  }}
+  .lc {{
+    flex: 1;
+  }}
+</style>
+</head>
+<body>
+  <div class="code-wrap" id="wrap">{''.join(rows)}</div>
+  <script>
+    const target = document.getElementById('target-line');
+    if (target) {{
+      target.scrollIntoView({{ block: 'center', behavior: 'smooth' }});
+    }}
+  </script>
+</body>
+</html>"""
+    components.html(doc_html, height=555, scrolling=False)
+
+
+def run_indexing_pipeline(
+    target_path: str,
+    repo_type: str,
+    uploaded_zip,
+    gemini_key: str | None,
+    embedding_mode: str,
+    use_cache: bool,
+) -> None:
+    if repo_type in {"local", "github"} and (not target_path or not target_path.strip()):
+        st.error("Please enter a valid folder path or GitHub repository URL.")
         return
-        
-    with st.spinner("Scanning and building semantic vector database index..."):
+    if repo_type == "zip" and uploaded_zip is None:
+        st.error("Please upload a .zip repository archive.")
+        return
+
+    with st.spinner("Scanning repository and building search index..."):
         try:
-            if repo_type == 'github':
-                files, name = clone_and_scan_github(target_path)
+            commit_sha = ""
+            if repo_type == "github":
+                files, name, commit_sha = clone_and_scan_github(target_path)
+                repo_key = f"github:{name}"
+            elif repo_type == "zip":
+                files = scan_zip_bytes(uploaded_zip.getvalue())
+                name = uploaded_zip.name
+                repo_key = f"zip:{name}"
             else:
-                name = os.path.basename(os.path.abspath(target_path))
-                files = scan_directory(target_path)
-                
+                abs_path = os.path.abspath(target_path.strip())
+                name = os.path.basename(abs_path) or abs_path
+                files = scan_directory(abs_path)
+                repo_key = f"local:{abs_path}"
+
             if not files:
                 st.error("No indexable code files found.")
                 return
-                
-            # Process statistics
-            total_bytes = sum(f['size'] for f in files)
-            total_lines = sum(f['lines'] for f in files)
-            
-            st.session_state.indexed_files = files
-            st.session_state.repo_name = name
-            st.session_state.stats = {
-                'total_files': len(files),
-                'total_lines': total_lines,
-                'total_bytes': total_bytes
-            }
-            
-            # Setup LangChain Text Splitters and Vector Embeddings
-            lc_docs = []
-            for file in files:
-                lc_docs.append(LCDocument(
-                    page_content=file['content'],
-                    metadata={"source": file['path']}
-                ))
-                
-            # Split documents
-            text_splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=200)
-            split_docs = text_splitter.split_documents(lc_docs)
-            
-            # --- Semantic Embedding with Auto-Retry + TF-IDF Fallback ---
+
             progress_bar = st.progress(0.0, text="Preparing index...")
-            total_chunks = len(split_docs)
-            
-            try:
-                embeddings = GoogleGenerativeAIEmbeddings(
-                    model="models/gemini-embedding-001",
-                    google_api_key=api_key
-                )
-                
-                batch_size = 5  # Small batches to stay safely under free-tier rate limits
-                vector_store = None
-                max_retries = 5
-                i = 0
-                
-                while i < total_chunks:
-                    batch = split_docs[i:i+batch_size]
-                    
-                    for attempt in range(max_retries):
-                        try:
-                            if vector_store is None:
-                                vector_store = FAISS.from_documents(batch, embeddings)
-                            else:
-                                vector_store.add_documents(batch)
-                            break  # Batch succeeded
-                        except Exception as embed_err:
-                            err_str = str(embed_err)
-                            if '429' in err_str or 'RESOURCE_EXHAUSTED' in err_str:
-                                if attempt >= max_retries - 1:
-                                    raise  # All retries exhausted -> fall to TF-IDF
-                                # Exponential backoff with server-suggested delay
-                                wait_time = min(90, (2 ** attempt) * 10)
-                                delay_match = re.search(r'retry in (\d+\.?\d*)s', err_str, re.IGNORECASE)
-                                if delay_match:
-                                    wait_time = max(wait_time, float(delay_match.group(1)) + 5)
-                                progress_bar.progress(
-                                    min(0.99, i / max(total_chunks, 1)),
-                                    text=f"Rate limited - waiting {wait_time:.0f}s (retry {attempt+1}/{max_retries})..."
-                                )
-                                time.sleep(wait_time)
-                            else:
-                                raise  # Non-rate-limit error -> propagate
-                    
-                    done = min(total_chunks, i + len(batch))
-                    progress_bar.progress(done / total_chunks, text=f"Embedded {done}/{total_chunks} chunks...")
-                    i += batch_size
-                    
-                    # Throttle: 5 reqs per 4s = ~75 req/min (safely under 100/min limit)
-                    if i < total_chunks:
-                        time.sleep(4)
-                
-                st.session_state.vector_store = vector_store
-                st.session_state.tfidf_retriever = None
-                st.session_state.retriever_type = "semantic"
-                
-            except Exception as embed_error:
-                # Quota fully exhausted -> fall back to TF-IDF (zero API calls needed)
-                progress_bar.progress(0.5, text="Falling back to keyword search...")
-                from langchain_community.retrievers import TFIDFRetriever
-                tfidf = TFIDFRetriever.from_documents(split_docs, k=5)
-                st.session_state.tfidf_retriever = tfidf
-                st.session_state.vector_store = None
-                st.session_state.retriever_type = "keyword"
-                st.warning(f"Embedding quota exceeded. Using keyword search instead.")
-            
+
+            def _on_progress(frac: float, msg: str) -> None:
+                progress_bar.progress(max(0.0, min(1.0, frac)), text=msg)
+
+            report: IndexBuildReport = build_hybrid_index(
+                files=files,
+                repo_key=repo_key,
+                embedding_mode=embedding_mode,
+                api_key=gemini_key,
+                use_cache=use_cache,
+                config=DEFAULT_CONFIG,
+                progress_cb=_on_progress,
+            )
             progress_bar.empty()
-            
-            # Clear chat history for the new codebase index
+
+            st.session_state.indexed_files = files
+            st.session_state.hybrid_retriever = report.retriever
+            st.session_state.index_report = report
+            st.session_state.repo_name = name
+            st.session_state.repo_fingerprint = compute_repo_fingerprint(files)
+            st.session_state.commit_sha = commit_sha
+            st.session_state.stats = {
+                "total_files": len(files),
+                "total_lines": sum(f.lines for f in files),
+                "total_bytes": sum(f.size for f in files),
+            }
             st.session_state.chat_history = []
-            st.session_state.active_file = files[0]['path'] if files else None
-            mode_label = "Semantic (FAISS)" if st.session_state.retriever_type == "semantic" else "Keyword (TF-IDF)"
-            st.success(f"Indexed {name}! {len(files)} files loaded. Search mode: {mode_label}")
-            
-        except Exception as e:
-            st.error(f"Failed to index codebase: {e}")
+            st.session_state.active_file = files[0].path
+            st.session_state.active_line_range = None
+            st.session_state.indexing_warning = report.warning
+
+            st.success(
+                f"Indexed {name} ({len(files)} files, {report.total_chunks} chunks) in "
+                f"{report.build_ms:.0f} ms — Mode: {report.retriever_mode} ({report.cache_status})"
+            )
+        except Exception as exc:
+            st.error(f"Failed to index codebase: {exc}")
+
 
 # --------------------------------------------------------------------------
-# FRONTEND INTERFACE DESIGN
+# SIDEBAR (KEYS, PROVIDER CASCADE & INDEXING)
 # --------------------------------------------------------------------------
+env_keys = load_provider_keys()
+cloud_mode = is_cloud_mode()
 
-# API Key Validation
-gemini_key = os.getenv("GEMINI_API_KEY")
-is_api_ready = gemini_key is not None and len(gemini_key.strip()) > 0
-
-# Sidebar Configuration
 with st.sidebar:
-    st.markdown('<div class="logo"><h2>SourceInsight</h2><p style="font-size:0.75rem; color:#57606a;">Local Codebase Q&A Analyzer</p></div>', unsafe_allow_html=True)
-    
-    # Status card indicator
-    if is_api_ready:
-        st.markdown("""
-        <div class="status-card status-success">
-            <span class="indicator-dot dot-success"></span>
-            <span><strong>API Connected:</strong> Ready. Index a repository to start.</span>
-        </div>
-        """, unsafe_allow_html=True)
+    st.markdown(
+        '<div class="logo"><h2>SourceInsight</h2>'
+        '<p style="font-size:0.75rem; color:#57606a;">Lightweight Hybrid RAG Codebase Q&A</p></div>',
+        unsafe_allow_html=True,
+    )
+
+    with st.expander("API Keys (Session BYOK)", expanded=False):
+        st.caption("Optional: override server keys for this session only (never saved to disk).")
+        st.session_state.byok_gemini = st.text_input(
+            "Gemini API Key", value=st.session_state.byok_gemini, type="password"
+        )
+        st.session_state.byok_groq = st.text_input(
+            "Groq API Key", value=st.session_state.byok_groq, type="password"
+        )
+        st.session_state.byok_openrouter = st.text_input(
+            "OpenRouter API Key", value=st.session_state.byok_openrouter, type="password"
+        )
+
+    active_keys = {
+        "gemini": st.session_state.byok_gemini.strip() or env_keys.get("gemini"),
+        "groq": st.session_state.byok_groq.strip() or env_keys.get("groq"),
+        "openrouter": st.session_state.byok_openrouter.strip() or env_keys.get("openrouter"),
+    }
+    configured_names = [k.title() for k, v in active_keys.items() if v]
+
+    if configured_names:
+        st.markdown(
+            f'<div class="status-card status-success">'
+            f'<span class="indicator-dot dot-success"></span>'
+            f'<span><strong>Providers Ready:</strong> {", ".join(configured_names)} (+ Extractive Fallback)</span>'
+            f"</div>",
+            unsafe_allow_html=True,
+        )
     else:
-        st.markdown("""
-        <div class="status-card status-warning">
-            <span class="indicator-dot dot-warning"></span>
-            <span><strong>API Key Missing:</strong> Configure <code>GEMINI_API_KEY</code> in the <code>.env</code> file & restart.</span>
-        </div>
-        """, unsafe_allow_html=True)
-        
-    # Index Repository inputs
+        st.markdown(
+            '<div class="status-card status-warning">'
+            '<span class="indicator-dot dot-warning"></span>'
+            '<span><strong>Offline Search Mode:</strong> No API keys detected. BM25F indexing &amp; '
+            "extractive code search work; add a Gemini/Groq/OpenRouter key for AI summaries.</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
     st.markdown("### Index Repository")
-    repo_type = st.radio("Repository Type", options=['local', 'github'], format_func=lambda x: "Local Folder" if x == 'local' else "GitHub Repository URL")
-    
-    if repo_type == 'local':
+    repo_options = ["github", "zip"] if cloud_mode else ["local", "github", "zip"]
+    repo_labels = {
+        "local": "Local Folder",
+        "github": "GitHub Repository URL",
+        "zip": "Upload ZIP Archive",
+    }
+    repo_type = st.radio(
+        "Repository Source",
+        options=repo_options,
+        format_func=lambda x: repo_labels[x],
+    )
+
+    repo_path = ""
+    uploaded_zip = None
+    if repo_type == "local":
         repo_path = st.text_input("Local Absolute Path", placeholder="e.g. C:\\Users\\dell\\Documents\\project")
-    else:
+    elif repo_type == "github":
         repo_path = st.text_input("GitHub URL", placeholder="e.g. https://github.com/owner/repo")
-        
-    if st.button("Index Codebase", type="primary", use_container_width=True):
-        if not is_api_ready:
-            st.error("Cannot index: GEMINI_API_KEY is not configured.")
-        else:
-            index_codebase(repo_path, repo_type, gemini_key)
-            
-    # Statistics Display
+    else:
+        uploaded_zip = st.file_uploader("Upload Repository (.zip)", type=["zip"])
+
+    mode_options = ["lexical_only", "auto"]
+    mode_labels = {
+        "lexical_only": "Instant Zero-Quota: BM25F + Char N-Gram",
+        "auto": "Hybrid: Gemini Embeddings + BM25F",
+    }
+    if is_local_dense_available():
+        mode_options.append("local_dense")
+        mode_labels["local_dense"] = "Offline Dense: SentenceTransformers + BM25F"
+
+    embedding_mode = st.selectbox(
+        "Retrieval Index Mode",
+        options=mode_options,
+        index=0,
+        format_func=lambda m: mode_labels[m],
+    )
+
+    preferred_provider = st.selectbox(
+        "LLM Failover Preference",
+        options=["auto", "gemini", "groq", "openrouter"],
+        format_func=lambda p: {
+            "auto": "Auto Cascade (Gemini Flash -> Lite -> Groq -> OpenRouter)",
+            "gemini": "Prefer Gemini (2.5-Flash -> 2.5-Flash-Lite)",
+            "groq": "Prefer Groq (Llama 3.3 70B)",
+            "openrouter": "Prefer OpenRouter (Free Tier)",
+        }[p],
+    )
+    use_cache = st.checkbox("Use Incremental Disk Cache", value=True)
+
+    c_idx, c_clr = st.columns([3, 2])
+    if c_idx.button("Index Codebase", type="primary", use_container_width=True):
+        run_indexing_pipeline(
+            repo_path,
+            repo_type,
+            uploaded_zip,
+            active_keys.get("gemini"),
+            embedding_mode,
+            use_cache,
+        )
+    if c_clr.button("Clear Cache", use_container_width=True):
+        clear_all_caches(DEFAULT_CONFIG.cache_dir)
+        st.session_state.response_cache.clear()
+        st.toast("Disk embedding and response caches cleared.")
+
     if st.session_state.indexed_files:
         st.markdown("---")
         st.markdown("### Current Index Status")
-        st.markdown(f"**Indexed Repo**: `{st.session_state.repo_name}`")
-        
+        repo_label = f"`{st.session_state.repo_name}`"
+        if st.session_state.commit_sha:
+            repo_label += f" (`{st.session_state.commit_sha}`)"
+        st.markdown(f"**Indexed Repo**: {repo_label}")
+
         c1, c2, c3 = st.columns(3)
-        c1.metric("Files", st.session_state.stats['total_files'])
+        c1.metric("Files", st.session_state.stats["total_files"])
         c2.metric("Lines", f"{st.session_state.stats['total_lines']:,}")
-        
-        kb_size = st.session_state.stats['total_bytes'] / 1024
-        if kb_size < 1024:
-            c3.metric("Size", f"{kb_size:.1f} KB")
-        else:
-            c3.metric("Size", f"{kb_size/1024:.2f} MB")
-            
-        
+        kb_size = st.session_state.stats["total_bytes"] / 1024
+        c3.metric("Size", f"{kb_size:.1f} KB" if kb_size < 1024 else f"{kb_size / 1024:.2f} MB")
+
+        report: IndexBuildReport | None = st.session_state.index_report
+        if report is not None:
+            st.caption(
+                f"Mode: **{report.retriever_mode}** • Cache: **{report.cache_status}** "
+                f"({report.chunks_reused} reused / {report.chunks_embedded} embedded) • {report.build_ms:.0f} ms"
+            )
+        if st.session_state.indexing_warning:
+            st.warning(st.session_state.indexing_warning)
+
         st.markdown("---")
         st.markdown("### Codebase Files")
-        file_paths = [f['path'] for f in st.session_state.indexed_files]
+        file_paths = [f.path for f in st.session_state.indexed_files]
         search_query = st.text_input("Filter files...", placeholder="Type to filter files list...")
-        
-        filtered_paths = [p for p in file_paths if search_query.lower() in p.lower()] if search_query else file_paths
-        
+        filtered_paths = (
+            [p for p in file_paths if search_query.lower() in p.lower()] if search_query else file_paths
+        )
         if filtered_paths:
-            # Build and render the nested file tree
-            tree_dict = build_tree_dict(filtered_paths)
+            tree_dict = build_tree_dict(tuple(filtered_paths))
             render_tree(tree_dict)
         else:
             st.caption("No matching files found.")
 
-# Main Dashboard layout tabs
-tab1, tab2 = st.tabs(["💬 Code Q&A Workspace", "📝 README Draft Workspace"])
 
 # --------------------------------------------------------------------------
-# TAB 1: CODE Q&A CHAT & VIEW SPLIT PANELS
+# MAIN WORKSPACE TABS
 # --------------------------------------------------------------------------
+candidates = build_provider_cascade(active_keys, preferred_provider=preferred_provider, config=DEFAULT_CONFIG)
+tab1, tab2 = st.tabs(["💬 Code Q&A Workspace", "📝 README Draft Workspace"])
+
 with tab1:
     if not st.session_state.indexed_files:
-        st.info("👈 Please enter a repository path in the sidebar and click **Index Codebase** to begin.")
+        st.info("👈 Select a repository source in the sidebar and click **Index Codebase** to begin.")
     else:
-        # Create side-by-side columns (resizable using mouse dragging via JS component)
         col_chat, col_code = st.columns([1, 1])
-        
-        # Inject custom client-side Javascript mouse resizer component
-        import streamlit.components.v1 as components
-        components.html("""
+
+        components.html(
+            """
 <script>
     const doc = window.parent.document;
     function setupDragPane() {
         const blocks = doc.querySelectorAll('[data-testid="stHorizontalBlock"]');
         blocks.forEach(block => {
-            // Find the horizontal block inside tab1 (Chat Workspace) containing 2 main columns
             if (block.children.length === 2 && !block.querySelector('.custom-resizer-bar')) {
                 const leftCol = block.children[0];
                 const rightCol = block.children[1];
-                
-                // Create resizer bar element
                 const resizer = doc.createElement('div');
                 resizer.className = 'custom-resizer-bar';
                 resizer.style.width = '8px';
@@ -500,35 +524,24 @@ with tab1:
                 resizer.style.flexShrink = '0';
                 resizer.style.alignSelf = 'stretch';
                 resizer.style.transition = 'background-color 0.2s';
-                
-                // Hover effect
+
                 resizer.addEventListener('mouseover', () => resizer.style.backgroundColor = '#0969da');
                 resizer.addEventListener('mouseout', () => resizer.style.backgroundColor = '#eaeef2');
-                
-                // Insert resizer between left and right columns
                 block.insertBefore(resizer, rightCol);
-                
-                // Ensure proper layout flex rules
+
                 leftCol.style.flex = 'none';
                 rightCol.style.flex = '1';
-                
-                // Restore saved width from localStorage
+
                 const savedWidth = localStorage.getItem('streamlit_left_col_width');
-                if (savedWidth) {
-                    leftCol.style.width = savedWidth + 'px';
-                } else {
-                    leftCol.style.width = '55%'; // Default initial ratio
-                }
-                
+                leftCol.style.width = savedWidth ? savedWidth + 'px' : '55%';
+
                 let isDragging = false;
-                
                 resizer.addEventListener('mousedown', function(e) {
                     isDragging = true;
                     doc.body.style.cursor = 'col-resize';
                     doc.body.style.userSelect = 'none';
                     e.preventDefault();
                 });
-                
                 doc.addEventListener('mousemove', function(e) {
                     if (!isDragging) return;
                     const blockRect = block.getBoundingClientRect();
@@ -538,7 +551,6 @@ with tab1:
                         localStorage.setItem('streamlit_left_col_width', newWidth);
                     }
                 });
-                
                 doc.addEventListener('mouseup', function() {
                     if (isDragging) {
                         isDragging = false;
@@ -553,153 +565,179 @@ with tab1:
     const observer = new MutationObserver(setupDragPane);
     observer.observe(doc.body, { childList: true, subtree: true });
 </script>
-        """, height=0, width=0)
-        
-        # Left Split: Q&A Chat Pane
+""",
+            height=0,
+            width=0,
+        )
+
         with col_chat:
             st.markdown("### Explain & Search Your Code")
-            
-            # Chat history container
             chat_container = st.container(height=450)
             with chat_container:
                 if not st.session_state.chat_history:
-                    st.markdown("""
-                    <div style="text-align: center; padding: 40px; color: var(--text-muted);">
-                        <h4>Welcome to SourceInsight Chat!</h4>
-                        <p>Ask where features are implemented or explain algorithms. The retriever will extract codebase sections dynamically using LangChain.</p>
-                    </div>
-                    """, unsafe_allow_html=True)
+                    st.markdown(
+                        """
+                        <div style="text-align: center; padding: 40px; color: var(--text-muted);">
+                            <h4>Welcome to SourceInsight Chat!</h4>
+                            <p>BM25F + char n-gram + import-graph retrieval with multi-provider failover and line-level citations.</p>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
                 else:
                     for idx_msg, msg in enumerate(st.session_state.chat_history):
                         with st.chat_message(msg["role"]):
-                            st.write(msg["content"])
-                            # Display references if assistant response
-                            if msg["role"] == "assistant" and msg.get("references"):
-                                st.markdown("**Referenced Files:**")
-                                for idx_ref, ref in enumerate(msg["references"]):
-                                    ref_key = f"chat-ref-{idx_msg}-{idx_ref}-{ref}"
-                                    if st.button(ref, key=ref_key):
-                                        st.session_state.active_file = ref
-                                        st.rerun()
-                                        
-            # Suggested questions chips
+                            st.markdown(msg["content"])
+                            if msg["role"] == "assistant":
+                                if msg.get("telemetry"):
+                                    st.caption(msg["telemetry"])
+                                refs: list[CitationRef] = msg.get("references", [])
+                                if refs:
+                                    st.markdown("**Referenced Locations:**")
+                                    ref_cols = st.columns(min(len(refs), 3))
+                                    for idx_ref, ref in enumerate(refs):
+                                        col_target = ref_cols[idx_ref % len(ref_cols)]
+                                        btn_key = f"chat-ref-{idx_msg}-{idx_ref}-{ref.label}"
+                                        if col_target.button(ref.label, key=btn_key, use_container_width=True):
+                                            st.session_state.active_file = ref.path
+                                            st.session_state.active_line_range = (
+                                                (ref.start_line, ref.end_line)
+                                                if ref.start_line >= 1
+                                                else None
+                                            )
+                                            st.rerun()
+
             st.caption("Suggested Questions:")
             s_cols = st.columns(4)
             suggestions = [
                 "Where is the entry point?",
                 "List all API endpoints",
                 "How is config loaded?",
-                "Explain error handling"
+                "Explain error handling",
             ]
-            
             clicked_query = None
             for idx, sug in enumerate(suggestions):
                 if s_cols[idx].button(sug, key=f"sug-{idx}", use_container_width=True):
                     clicked_query = sug
-                    
-            # User input box
+
             user_query = st.chat_input("Ask a question about the codebase...")
             if clicked_query:
                 user_query = clicked_query
-                
+
             if user_query:
-                st.session_state.chat_history.append({"role": "user", "content": user_query})
-                
-                with st.spinner("Searching codebase..."):
+                if st.session_state.hybrid_retriever is None:
+                    st.error("No search index available. Please re-index the codebase.")
+                else:
+                    prior_history = list(st.session_state.chat_history)
+                    st.session_state.chat_history.append({"role": "user", "content": user_query})
+
                     try:
-                        # Retrieve documents using the available retriever
-                        if st.session_state.vector_store:
-                            retrieved_docs = st.session_state.vector_store.similarity_search(user_query, k=5)
-                        elif st.session_state.tfidf_retriever:
-                            retrieved_docs = st.session_state.tfidf_retriever.invoke(user_query)
-                        else:
-                            st.error("No search index available. Please re-index the codebase.")
-                            st.stop()
-                        
-                        # Build context prompt
-                        context_txt = ""
-                        referenced_paths = set()
-                        for doc in retrieved_docs:
-                            source = doc.metadata.get("source", "unknown")
-                            referenced_paths.add(source)
-                            context_txt += f"--- FILE: {source} ---\n{doc.page_content}\n---\n\n"
-                            
-                        # Add global directory layout overview to context
-                        all_file_tree = "\n".join([f"- {f['path']}" for f in st.session_state.indexed_files])
-                        
-                        prompt = f"""
-You are an expert software developer and codebase analyzer. Your task is to answer user questions about this codebase with high accuracy and complete grounding in the actual code.
-You will be provided with:
-1. The global directory layout:
-{all_file_tree}
-
-2. High-relevance matching snippets extracted from vector search:
-{context_txt}
-
-User Question: "{user_query}"
-
-Provide a detailed, technical explanation. Reference specific files, folders, and explain the code implementation. Use code snippets and markdown formatting.
-"""
-                        
-                        llm = ChatGoogleGenerativeAI(
-                            model="gemini-2.5-flash",
-                            google_api_key=gemini_key
+                        search_query = contextualize_query(user_query, prior_history)
+                        retrieval_res = st.session_state.hybrid_retriever.search(
+                            search_query,
+                            candidate_k=DEFAULT_CONFIG.candidate_k,
+                            final_k=DEFAULT_CONFIG.final_k,
                         )
-                        response_msg = llm.invoke(prompt)
-                        response = response_msg.content
-                        
-                        st.session_state.chat_history.append({
-                            "role": "assistant",
-                            "content": response,
-                            "references": list(referenced_paths)
-                        })
+
+                        cache_obj: ResponseCache = st.session_state.response_cache
+                        history_tag = str(len(prior_history)) if prior_history else "0"
+                        cache_key = ResponseCache.make_key(
+                            st.session_state.repo_fingerprint,
+                            f"qa:{preferred_provider}:{history_tag}",
+                            search_query,
+                        )
+                        cached_hit = cache_obj.get(cache_key)
+
+                        with chat_container:
+                            with st.chat_message("user"):
+                                st.markdown(user_query)
+                            with st.chat_message("assistant"):
+                                t_gen0 = time.perf_counter()
+                                if cached_hit is not None:
+                                    response_text, cached_provider = cached_hit
+                                    st.markdown(response_text)
+                                    provider_label = f"cache-hit ({cached_provider})"
+                                else:
+                                    prompt = build_qa_prompt(
+                                        user_query=user_query,
+                                        retrieved_docs=retrieval_res.documents,
+                                        files=st.session_state.indexed_files,
+                                        chat_history=prior_history,
+                                        max_history_turns=DEFAULT_CONFIG.max_history_turns,
+                                    )
+                                    token_stream, stream_meta = stream_cascade_answer(
+                                        prompt=prompt,
+                                        candidates=candidates,
+                                        retrieval_result=retrieval_res,
+                                        user_query=user_query,
+                                    )
+                                    response_text = str(st.write_stream(token_stream))
+                                    provider_label = stream_meta.get("provider", "unknown")
+                                    if provider_label != "extractive-fallback" and response_text.strip():
+                                        cache_obj.put(cache_key, response_text, provider_label)
+                                gen_ms = (time.perf_counter() - t_gen0) * 1000.0
+
+                        valid_paths = {f.path for f in st.session_state.indexed_files}
+                        citations = extract_validated_citations(
+                            response_text=response_text,
+                            retrieved_docs=retrieval_res.documents,
+                            valid_paths=valid_paths,
+                        )
+                        telemetry_line = (
+                            f"Retrieval: {retrieval_res.latency_ms:.1f} ms ({retrieval_res.mode}, "
+                            f"{retrieval_res.dense_hits} dense / {retrieval_res.lexical_hits} lexical) "
+                            f"• Provider: {provider_label} • {gen_ms:.0f} ms"
+                        )
+                        st.session_state.chat_history.append(
+                            {
+                                "role": "assistant",
+                                "content": response_text,
+                                "references": citations,
+                                "telemetry": telemetry_line,
+                            }
+                        )
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"Error executing retrieval query: {e}")
-                        
-        # Right Split: Code Viewer Pane
+                    except Exception as exc:
+                        st.error(f"Error executing retrieval/generation query: {exc}")
+
         with col_code:
             st.markdown("### Code Viewer")
             if st.session_state.active_file:
-                # Find matching file content
                 active_path = st.session_state.active_file
-                file_obj = next((f for f in st.session_state.indexed_files if f['path'] == active_path), None)
-                
-                if file_obj:
-                    st.markdown(f"📄 **Viewing file**: `{active_path}` ({file_obj['lines']} lines)")
-                    
-                    # Language detection based on extension
-                    ext = os.path.splitext(active_path)[1].lower()
-                    lang_map = {
-                        '.js': 'javascript', '.jsx': 'javascript',
-                        '.ts': 'typescript', '.tsx': 'typescript',
-                        '.py': 'python', '.json': 'json',
-                        '.css': 'css', '.html': 'html',
-                        '.md': 'markdown', '.toml': 'toml',
-                        '.yaml': 'yaml', '.yml': 'yaml'
-                    }
-                    lang = lang_map.get(ext, 'plaintext')
-                    
-                    # Streamlit code renderer
-                    st.code(file_obj['content'], language=lang, line_numbers=True)
+                file_obj: IndexedFile | None = next(
+                    (f for f in st.session_state.indexed_files if f.path == active_path),
+                    None,
+                )
+                if file_obj is not None:
+                    line_range = st.session_state.active_line_range
+                    header_col, action_col = st.columns([4, 1])
+                    if line_range:
+                        s_l, e_l = line_range
+                        header_col.markdown(
+                            f"📄 **Viewing**: `{active_path}` ({file_obj.lines} lines) — "
+                            f"**Highlighted L{s_l}–L{e_l}**"
+                        )
+                        if action_col.button("Full Syntax View", use_container_width=True):
+                            st.session_state.active_line_range = None
+                            st.rerun()
+                        render_highlighted_code_html(file_obj.content, s_l, e_l)
+                    else:
+                        header_col.markdown(f"📄 **Viewing**: `{active_path}` ({file_obj.lines} lines)")
+                        st.code(file_obj.content, language=file_obj.language, line_numbers=True)
                 else:
                     st.caption("File not found in current index directory.")
             else:
-                st.info("Select a file from the sidebar browser or click reference badges in chat to view code details.")
+                st.info("Select a file from the sidebar browser or click citation badges in chat to inspect code.")
 
-# --------------------------------------------------------------------------
-# TAB 2: README DRAFT WORKSPACE
-# --------------------------------------------------------------------------
+
 with tab2:
     if not st.session_state.indexed_files:
         st.info("👈 Please index a repository first to activate the README generator.")
     else:
         st.markdown("## Draft a README Section")
-        st.caption("Generate professional, context-aware README sections directly from your codebase files.")
-        
-        # Grid layout for options and generator
+        st.caption("Generates grounded Markdown sections using RAG retrieval, project manifests, and provider failover.")
+
         col_params, col_preview = st.columns([1, 1])
-        
         with col_params:
             readme_section = st.selectbox(
                 "README Section to Draft",
@@ -709,65 +747,48 @@ with tab2:
                     "Architecture & Folder Layout",
                     "Usage Guide",
                     "API Reference",
-                    "Configuration & Env Settings"
-                ]
+                    "Configuration & Env Settings",
+                ],
             )
-            
             readme_instructions = st.text_area(
                 "Special Instructions (Optional)",
-                placeholder="e.g. Include setup parameters for Docker, write in a descriptive developer tone, outline requirements...",
-                height=100
+                placeholder="e.g. Include Docker parameters, highlight CLI commands, or target contributors...",
+                height=100,
             )
-            
             if st.button("Draft README Section", use_container_width=True):
-                with st.spinner("Generating section draft..."):
-                    try:
-                        # Find core configuration files to provide context
-                        key_files = [
-                            f for f in st.session_state.indexed_files 
-                            if os.path.basename(f['path']).lower() in [
-                                'package.json', 'requirements.txt', 'cargo.toml', 'app.py', 
-                                'server.js', 'readme.md', 'setup.py'
-                            ] or f['path'].count('/') == 0
-                        ]
-                        
-                        file_structure = "\n".join([f"- {f['path']}" for f in st.session_state.indexed_files])
-                        file_contents_context = "\n\n".join([
-                            f"--- FILE: {f['path']} ---\n{f['content']}\n---" for f in key_files
-                        ])
-                        
-                        prompt = f"""
-You are an expert developer and technical writer. Your task is to draft a specific section of a GitHub README.md for the indexed codebase.
-Here is the repository structure:
-{file_structure}
+                if not candidates:
+                    st.error("Add at least one API key (Gemini, Groq, or OpenRouter) to draft README sections.")
+                else:
+                    with st.spinner("Retrieving grounded context and drafting section..."):
+                        try:
+                            draft, used_label = generate_readme_section(
+                                llm=None,
+                                section=readme_section,
+                                instructions=readme_instructions,
+                                files=st.session_state.indexed_files,
+                                retriever=st.session_state.hybrid_retriever,
+                                config=DEFAULT_CONFIG,
+                                candidates=candidates,
+                                cache=st.session_state.response_cache,
+                                repo_fingerprint=st.session_state.repo_fingerprint,
+                            )
+                            st.session_state.readme_draft = draft
+                            st.success(f"Draft generated via {used_label}!")
+                        except Exception as exc:
+                            st.error(f"Failed to generate draft: {exc}")
 
-Here are key configuration files context:
-{file_contents_context}
-
-Section to draft: "{readme_section}"
-Additional instructions from user: "{readme_instructions or 'None'}"
-
-Write a detailed, beautifully-formatted, professional Markdown section for the README. It must reflect the actual implementation in the codebase.
-"""
-                        
-                        llm = ChatGoogleGenerativeAI(
-                            model="gemini-2.5-flash",
-                            google_api_key=gemini_key
-                        )
-                        draft_msg = llm.invoke(prompt)
-                        draft = draft_msg.content
-                        st.session_state.readme_draft = draft
-                        st.success("Draft generated successfully!")
-                    except Exception as e:
-                        st.error(f"Failed to generate draft: {e}")
-                        
         with col_preview:
             st.markdown("### Draft Preview")
             if st.session_state.readme_draft:
-                # Preview area
                 st.text_area("Markdown Code", value=st.session_state.readme_draft, height=350)
-                # Rendered markdown preview
+                st.download_button(
+                    "Download README.md",
+                    data=st.session_state.readme_draft,
+                    file_name="README.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
                 with st.expander("Rendered Preview", expanded=True):
                     st.markdown(st.session_state.readme_draft)
             else:
-                st.caption("No draft has been generated yet. Configure settings on the left and click Draft.")
+                st.caption("No draft generated yet. Configure settings on the left and click Draft.")
